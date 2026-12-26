@@ -10,7 +10,7 @@
  * - UTM attribution with first/last touch
  * - File-based JSON database
  * 
- * Version: 2.0.0
+ * Version: 2.3.0
  * Host at: api.preciousadedokun.com.ng/v1/analytics
  */
 
@@ -33,6 +33,10 @@ define('API_KEYS', [
     'global_analytics_key_2024' => 'global',
     // Add more keys as needed: 'your_key_here' => 'project_id'
 ]);
+
+// These projects start again every 1 January, Nigerian time: the first visit of the year deletes everything older.
+// The day given here is where the first count starts, so the first visit after the upload deletes what came before it.
+define('YEARLY_PROJECTS', ['apcodesphere_portfolio' => '2026-12-26']);
 
 // Cache configuration
 define('CACHE_ENABLED', true);
@@ -68,7 +72,7 @@ function setCache($key, $data, $ttl = CACHE_TTL) {
         'data' => $data,
         'expires' => time() + $ttl
     ];
-    file_put_contents($cacheFile, json_encode($cache));
+    writeWhole($cacheFile, $cache);
 }
 
 function clearCache($pattern = null) {
@@ -113,7 +117,7 @@ $defaultFiles = [
 
 foreach ($defaultFiles as $file => $default) {
     if (!file_exists($file)) {
-        file_put_contents($file, json_encode($default));
+        writeWhole($file, $default);
     }
 }
 
@@ -202,6 +206,11 @@ function detectOS($userAgent) {
  * Get geolocation from IP (using ip-api.com free service)
  */
 function getLocation($ip) {
+    static $known = [];
+    return $known[$ip] ??= lookUpLocation($ip);
+}
+
+function lookUpLocation($ip) {
     // Skip private IPs
     if (empty($ip) || filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
         return [
@@ -217,12 +226,13 @@ function getLocation($ip) {
     $cacheTime = 86400; // 24 hours cache
     
     if (file_exists($cacheFile) && (time() - filemtime($cacheFile) < $cacheTime)) {
-        return json_decode(file_get_contents($cacheFile), true);
+        $saved = json_decode((string) file_get_contents($cacheFile), true);
+        if (is_array($saved)) return $saved;
     }
     
     // Use ip-api.com for geolocation (free tier: 45 requests/minute)
     try {
-        $response = @file_get_contents('http://ip-api.com/json/' . $ip . '?fields=status,country,city,regionName,timezone,isp,query');
+        $response = @file_get_contents('http://ip-api.com/json/' . $ip . '?fields=status,country,city,regionName,timezone,isp,query', false, stream_context_create(['http' => ['timeout' => 3]]));
         if ($response) {
             $data = json_decode($response, true);
             if ($data && $data['status'] === 'success') {
@@ -234,7 +244,7 @@ function getLocation($ip) {
                     'isp' => $data['isp'] ?? 'Unknown'
                 ];
                 // Cache the result
-                file_put_contents($cacheFile, json_encode($result));
+                writeWhole($cacheFile, $result);
                 return $result;
             }
         }
@@ -252,22 +262,137 @@ function getLocation($ip) {
 }
 
 /**
- * Save data to JSON file with locking
+ * Only one visit saves at a time. Without this, two visits read the same file and the second one undoes the first.
+ * The lock is let go when the request ends.
  */
-function saveData($file, $data) {
-    $json = json_encode($data, JSON_PRETTY_PRINT);
-    file_put_contents($file, $json, LOCK_EX);
+function lockData() {
+    static $lock = null;
+    $lock ??= fopen(DATA_DIR . '/.lock', 'c');
+    if (!$lock || !flock($lock, LOCK_EX)) {
+        throw new RuntimeException('Could not lock the data');
+    }
 }
 
 /**
- * Read data from JSON file
+ * Write a whole file, then swap it in. Nobody ever reads a half-written file, and a failed write leaves the old one alone.
+ */
+function writeWhole($file, $data, $flags = 0) {
+    $json = json_encode($data, $flags | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
+    if ($json === false || !is_array(json_decode($json, true))) {
+        throw new RuntimeException('Could not prepare ' . basename($file));
+    }
+    $new = $file . '.' . uniqid('', true) . '.new';
+    if (file_put_contents($new, $json) !== strlen($json) || !rename($new, $file)) {
+        @unlink($new);
+        throw new RuntimeException('Could not save ' . basename($file));
+    }
+}
+
+/**
+ * Save data to JSON file, keeping a copy of how it was at the start of the day
+ */
+function saveData($file, $data) {
+    $copy = DATA_DIR . '/daily-' . basename($file);
+    if (is_file($file) && (!is_file($copy) || date('Y-m-d', filemtime($copy)) !== date('Y-m-d'))) {
+        copy($file, $copy);
+    }
+    writeWhole($file, $data, JSON_PRETTY_PRINT);
+}
+
+/**
+ * Read data from JSON file. A damaged file is never treated as an empty one, because the next save would make that true.
  */
 function readData($file) {
-    if (file_exists($file)) {
-        $content = file_get_contents($file);
-        return json_decode($content, true) ?: [];
+    $empty = [basename($file, '.json') => []];
+    if (!file_exists($file)) return $empty;
+    $content = file_get_contents($file);
+    if ($content === false) throw new RuntimeException('Could not read ' . basename($file));
+    $data = json_decode($content, true);
+    if (is_array($data)) return $data + $empty;
+
+    // Put the damaged file aside and carry on from the daily copy
+    lockData();
+    $data = json_decode((string) file_get_contents($file), true);
+    if (is_array($data)) return $data + $empty;
+    $copy = DATA_DIR . '/daily-' . basename($file);
+    $data = is_file($copy) ? json_decode((string) file_get_contents($copy), true) : null;
+    if (!rename($file, DATA_DIR . '/damaged-' . date('Ymd-His') . '-' . basename($file))) {
+        throw new RuntimeException('Could not put aside ' . basename($file));
     }
-    return [];
+    $data = (is_array($data) ? $data : []) + $empty;
+    writeWhole($file, $data, JSON_PRETTY_PRINT);
+    return $data;
+}
+
+/**
+ * Delete a yearly project's older records, once for each new start day. Call it with the data locked.
+ */
+function startNewYear($projectId) {
+    if (!isset(YEARLY_PROJECTS[$projectId])) return;
+    $startFile = DATA_DIR . '/started.json';
+    $started = readData($startFile)['started'];
+    $newYear = (new DateTime('@' . time()))->setTimezone(new DateTimeZone('Africa/Lagos'))->format('Y') . '-01-01';
+    $firstDay = max(YEARLY_PROJECTS[$projectId], $newYear);
+    if ($firstDay <= ($started[$projectId] ?? '')) return;
+
+    $firstSecond = (new DateTime($firstDay, new DateTimeZone('Africa/Lagos')))->getTimestamp();
+    $clean = function($rows) use (&$clean, $projectId, $firstDay, $firstSecond) {
+        $list = array_is_list($rows);
+        foreach ($rows as $key => $row) {
+            if (!is_array($row)) continue;
+            if (!isset($row['project_id'])) { $rows[$key] = $clean($row); continue; } // a group of rows
+            if ($row['project_id'] !== $projectId) continue;
+            if (isset($row['dates'])) {
+                $dates = array_filter($row['dates'], fn($day) => $day >= $firstDay, ARRAY_FILTER_USE_KEY);
+                if ($dates) $rows[$key] = ['total' => array_sum($dates), 'dates' => $dates] + $row;
+                else unset($rows[$key]);
+            } elseif (($row['timestamp'] ?? $row['last_active'] ?? 0) < $firstSecond) {
+                unset($rows[$key]); // the load and reading averages have no date, so they start again too
+            }
+        }
+        return $list ? array_values($rows) : $rows;
+    };
+    foreach ([PAGEVIEWS_FILE, SESSIONS_FILE, UTM_FILE, REFERRERS_FILE, DEVICES_FILE, LOCATIONS_FILE, EVENTS_FILE, PERFORMANCE_FILE, PAGETIME_FILE] as $file) {
+        writeWhole($file, array_map($clean, readData($file)), JSON_PRETTY_PRINT);
+        // The copies hold the old year too
+        $copies = array_merge([DATA_DIR . '/daily-' . basename($file), DATA_DIR . '/' . basename($file, '.json') . '.before-clear.json'], glob(DATA_DIR . '/damaged-*-' . basename($file)) ?: []);
+        foreach ($copies as $copy) if (is_file($copy)) unlink($copy);
+    }
+    clearCache();
+    if (is_file(__DIR__ . '/clear-old-stats.php')) unlink(__DIR__ . '/clear-old-stats.php'); // the old one-time script
+    writeWhole($startFile, ['started' => [$projectId => $firstDay] + $started]);
+}
+
+/**
+ * What anyone may see. The API is open, so it never gives out who a visitor is or what city they are in.
+ * `ip` becomes a code that is the same for the same visitor, so people can still be counted.
+ */
+function withoutVisitorDetails($rows) {
+    static $secret = null;
+    if ($secret === null) {
+        $file = DATA_DIR . '/secret.json';
+        if (!is_file($file)) {
+            lockData();
+            clearstatcache();
+            if (!is_file($file)) writeWhole($file, ['secret' => bin2hex(random_bytes(32))]);
+        }
+        $secret = json_decode((string) file_get_contents($file), true)['secret'] ?? '';
+        if ($secret === '') throw new RuntimeException('No secret');
+    }
+    $hide = array_flip(['city', 'region', 'isp', 'timezone', 'user_agent', 'screen_resolution', 'viewport', 'color_depth', 'connection_type', 'cookies_enabled', 'js_enabled']);
+    // Some lists use the page address as the name of the row
+    $names = array_map(fn($name) => is_string($name) && preg_match('/[?#]/', $name) ? preg_split('/[?#]/', $name)[0] . '~' . substr(hash_hmac('sha256', $name, $secret), 0, 8) : $name, array_keys($rows));
+    return $rows ? array_combine($names, array_map(function($row) use ($secret, $hide) {
+        if (!is_array($row)) return $row;
+        $row = array_diff_key($row, $hide);
+        if (isset($row['ip'])) $row['ip'] = substr(hash_hmac('sha256', $row['ip'], $secret), 0, 16);
+        // The part of an address after ? can hold a name or an email
+        foreach (['page', 'page_url', 'referrer', 'full_url', 'first_page', 'label'] as $address) {
+            if (isset($row[$address]) && is_string($row[$address])) $row[$address] = preg_split('/[?#]/', $row[$address])[0];
+        }
+        if (isset($row['pages']) && is_array($row['pages'])) $row['pages'] = withoutVisitorDetails($row['pages']);
+        return $row;
+    }, $rows)) : [];
 }
 
 /**
@@ -788,7 +913,7 @@ function getSummary($projectId, $days = 7) {
     // Get top pages
     $pages = [];
     foreach ($projectPageviews as $pv) {
-        $page = $pv['page'];
+        $page = preg_split('/[?#]/', $pv['page'])[0];
         if (!isset($pages[$page])) {
             $pages[$page] = 0;
         }
@@ -832,9 +957,9 @@ function getSummary($projectId, $days = 7) {
             'locations' => array_filter($locations['locations'], function($l) use ($projectId) {
                 return $l['project_id'] === $projectId;
             }),
-            'top_referrers' => array_slice(array_filter($referrers['referrers'], function($r) use ($projectId) {
+            'top_referrers' => withoutVisitorDetails(array_slice(array_filter($referrers['referrers'], function($r) use ($projectId) {
                 return $r['project_id'] === $projectId;
-            }), 0, 10, true),
+            }), 0, 10, true)),
         ],
         'period' => $days . ' days',
         'project_id' => $projectId
@@ -935,7 +1060,9 @@ function getAnalytics($projectId, $type = 'all', $startDate = null, $endDate = n
         }
     }
     
-    return $result;
+    return $type === 'all' || !in_array($type, ['pageviews', 'utm', 'referrers', 'devices', 'locations', 'events', 'performance', 'pagetime', 'sessions'], true)
+        ? array_map('withoutVisitorDetails', $result)
+        : withoutVisitorDetails($result);
 }
 
 /**
@@ -982,6 +1109,12 @@ function getProjects() {
 }
 
 // ==================== ROUTING ====================
+
+set_exception_handler(function($e) {
+    error_log('[analytics] ' . $e->getMessage() . ' at line ' . $e->getLine());
+    http_response_code(500);
+    echo json_encode(['error' => 'Something went wrong. Nothing was changed.']);
+});
 
 // CORS - Allow all origins for global access
 header('Access-Control-Allow-Origin: *');
@@ -1033,6 +1166,15 @@ if ($method === 'POST' && ($path === 'track' || $path === 'track.php' || $path =
         $projectId = $input['project_id'];
     }
     
+    // Ask where the visitor is first, so a slow answer doesn't hold up everyone else
+    if (($input['type'] ?? '') !== 'event') getLocation(getClientIP());
+    lockData();
+    try {
+        startNewYear($projectId);
+    } catch (Throwable $e) {
+        error_log('[analytics] New year clear-out failed, next visit tries again: ' . $e->getMessage()); // this visit still counts
+    }
+    
     // Register project if new
     registerProject($projectId, $input['project_name'] ?? '', $input['domain'] ?? '');
     
@@ -1051,7 +1193,7 @@ if ($method === 'GET' && $path === 'summary') {
     $days = isset($_GET['days']) ? intval($_GET['days']) : 7;
     
     // Check cache
-    $cacheKey = "summary_{$projectId}_{$days}";
+    $cacheKey = "safe_summary_{$projectId}_{$days}";
     $cached = getCached($cacheKey, 60); // 60 second cache
     if ($cached !== null) {
         echo json_encode($cached);
@@ -1075,7 +1217,7 @@ if ($method === 'GET' && $path === 'analytics') {
     
     // Check cache for non-filtered requests
     if (!$startDate && !$endDate) {
-        $cacheKey = "analytics_{$projectId}_{$type}";
+        $cacheKey = "safe_analytics_{$projectId}_{$type}";
         $cached = getCached($cacheKey, 60);
         if ($cached !== null) {
             echo json_encode($cached);
@@ -1123,7 +1265,7 @@ if ($method === 'GET' && $path === 'health') {
     echo json_encode([
         'status' => 'healthy',
         'timestamp' => time(),
-        'version' => '2.0.0',
+        'version' => '2.3.0',
         'projects_count' => count(getProjects()),
         'api_keys_configured' => count(API_KEYS),
         'cache_enabled' => CACHE_ENABLED
